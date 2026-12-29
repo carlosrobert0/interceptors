@@ -1,4 +1,5 @@
 import net from 'node:net'
+import { EventEmitter } from 'node:events'
 import tls from 'node:tls'
 import { invariant } from 'outvariant'
 import { toBuffer } from '../../utils/buffer-utils'
@@ -16,6 +17,11 @@ import {
 const kListenerWrap = Symbol('kListenerWrap')
 export const kRawSocket = Symbol('kRawSocket')
 export const kPatched = Symbol('kPatched')
+/**
+ * Marks the interceptor's own listeners on the client socket so they
+ * survive the consumer calling "socket.removeAllListeners()".
+ */
+export const kInternalListener = Symbol('kInternalListener')
 
 const logger = createLogger('socket')
 
@@ -129,6 +135,43 @@ interface PendingServerEnd {
   chunk?: string | Uint8Array
   encoding?: BufferEncoding
   callback?: () => void
+}
+
+/**
+ * Keep the interceptor's listeners when the consumer calls
+ * "removeAllListeners()" without arguments (e.g. database drivers do
+ * that right after connecting). The server socket shares the emitter
+ * with the client socket, so its listeners would be removed too and
+ * the client writes would never reach the interceptor.
+ */
+function preserveInternalListeners(socket: net.Socket): void {
+  const realRemoveAllListeners = socket.removeAllListeners
+
+  socket.removeAllListeners = function (this: net.Socket, ...args) {
+    if (args.length > 0) {
+      return realRemoveAllListeners.apply(this, args)
+    }
+
+    const internalListeners = this.eventNames().flatMap((event) => {
+      return this.rawListeners(event)
+        .filter((listener) => {
+          return (
+            event === 'internal:write' ||
+            event === 'internal:drain' ||
+            kInternalListener in listener
+          )
+        })
+        .map((listener) => [event, listener] as const)
+    })
+
+    realRemoveAllListeners.apply(this, args)
+
+    for (const [event, listener] of internalListeners) {
+      EventEmitter.prototype.on.call(this, event, listener as () => void)
+    }
+
+    return this
+  }
 }
 
 function toServerSocket<T extends net.Socket>(socket: T): T {
@@ -561,6 +604,7 @@ export class TcpSocketController extends SocketController {
         this.#corkedReads = []
       })
 
+    preserveInternalListeners(this.socket)
     this.serverSocket = toServerSocket(this.socket)
 
     this.pendingConnection = Promise.withResolvers()

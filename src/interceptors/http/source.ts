@@ -21,6 +21,7 @@ import { handleRequest, HandleRequestOptions } from '../../utils/handle-request'
 import { isResponseError, kErrorResponse } from '../../utils/response-utils'
 import { createLogger } from '../../utils/logger'
 import {
+  kInternalListener,
   kRawSocket,
   SocketController,
   type FlushPendingDataFunction,
@@ -680,7 +681,10 @@ export class NodeHttpRequestSource extends Interceptor<HttpRequestEventMap> {
           })
         }
 
-        rawSocket.on('newListener', onClientRead)
+        rawSocket.on(
+          'newListener',
+          Object.assign(onClientRead, { [kInternalListener]: true })
+        )
 
         if (
           rawSocket.listenerCount('data') +
